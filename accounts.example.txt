@@ -1,0 +1,19 @@
+# One Twitter/X handle per line. The @ is optional.
+# Lines starting with # are comments and are ignored.
+#
+# Copy this file to accounts.txt and replace with the accounts you follow.
+# accounts.txt is gitignored so your personal list stays private.
+
+# Space / aerospace
+nasa
+spacex
+RocketLab
+
+# Robotics / ML
+karpathy
+ylecun
+GeneralistAI
+
+# Startups / careers
+ycombinator
+80000hours

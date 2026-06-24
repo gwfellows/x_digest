@@ -1,0 +1,17 @@
+# Secrets and personal config — keep private, commit the *.example.* versions
+config.env
+prompt.txt
+accounts.txt
+
+# Personal launchd job (contains your home path); ship a template instead
+com.grant.twitterdigest.plist
+
+# macOS
+.DS_Store
+
+# Runtime / build
+logs/
+__pycache__/
+*.pyc
+.venv/
+venv/
