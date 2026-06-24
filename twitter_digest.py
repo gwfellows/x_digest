@@ -26,6 +26,7 @@ from email.mime.text import MIMEText
 from email.utils import parsedate_to_datetime
 
 import feedparser
+import requests
 
 try:
     from dotenv import load_dotenv
@@ -150,10 +151,15 @@ def fetch_account(account, cfg, cutoff):
     url = f"{cfg['nitter_base']}/{account}/rss"
     tweets = []
     try:
-        feed = feedparser.parse(
+        # Fetch via requests so we get a hard timeout — feedparser.parse(url)
+        # has no timeout and can hang the entire run on a dead Nitter feed.
+        resp = requests.get(
             url,
-            request_headers={"User-Agent": "twitter-digest/1.0"},
+            headers={"User-Agent": "twitter-digest/1.0"},
+            timeout=HTTP_TIMEOUT_SECONDS,
         )
+        resp.raise_for_status()
+        feed = feedparser.parse(resp.content)
         if feed.bozo and not feed.entries:
             log(f"  {account}: feed error ({feed.bozo_exception}) — skipping")
             return tweets
