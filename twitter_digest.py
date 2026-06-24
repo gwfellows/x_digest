@@ -11,6 +11,7 @@ Classification runs via the Claude Code CLI in non-interactive mode
 rather than a paid API key.
 """
 
+import difflib
 import html
 import json
 import os
@@ -40,12 +41,22 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.env")
 ACCOUNTS_PATH = os.path.join(BASE_DIR, "accounts.txt")
 PROMPT_PATH = os.path.join(BASE_DIR, "prompt.txt")
+SEEN_PATH = os.path.join(BASE_DIR, "seen.json")  # dedup memory across runs
 
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-4-6"
 CLAUDE_TIMEOUT_SECONDS = 240
 CLASSIFY_BATCH_SIZE = 40  # tweets per Claude call (smaller = sharper + safer output)
 REQUEST_SLEEP_SECONDS = 1.0
 HTTP_TIMEOUT_SECONDS = 20
+
+# Dedup: don't show the same item (or a reworded near-copy) twice.
+DEDUP_DAYS = 7             # how long to remember shown items
+DEDUP_SIMILARITY = 0.80    # 0-1; higher = stricter (fewer things treated as dups)
+DEDUP_MIN_LEN = 50         # skip fuzzy matching on very short texts (false-match risk)
+
+# Runtime budget: cap awake fetch time so a slow/interrupted run ends itself
+# and emails what it has, instead of lingering and blocking the next run.
+RUN_BUDGET_SECONDS = 1800   # 30 minutes
 
 
 def log(msg):
@@ -82,6 +93,8 @@ def load_config():
         "claude_model": get("CLAUDE_MODEL", DEFAULT_CLAUDE_MODEL) or DEFAULT_CLAUDE_MODEL,
         "nitter_base": get("NITTER_BASE", "https://nitter.net").rstrip("/"),
         "lookback_hours": float(get("LOOKBACK_HOURS", "25")),
+        "dedup_days": int(get("DEDUP_DAYS", str(DEDUP_DAYS))),
+        "dedup_similarity": float(get("DEDUP_SIMILARITY", str(DEDUP_SIMILARITY))),
         "email_to": get("EMAIL_TO", required=True),
         "smtp_host": get("SMTP_HOST", required=True),
         "smtp_port": int(get("SMTP_PORT", "587")),
@@ -168,12 +181,14 @@ def fetch_account(account, cfg, cutoff):
             if dt is None or dt < cutoff:
                 continue
             text = strip_html(entry.get("title") or entry.get("summary") or "")
+            link = entry.get("link", "")
             tweets.append(
                 {
                     "account": account,
                     "text": text,
-                    "link": entry.get("link", ""),
+                    "link": link,
                     "dt": dt,
+                    "sid": status_id(link),  # stable cross-day dedup key
                 }
             )
         log(f"  {account}: {len(tweets)} tweet(s) within window")
@@ -186,8 +201,13 @@ def fetch_all(accounts, cfg):
     """Fetch every account, sleeping between requests. Returns flat list."""
     cutoff = datetime.now(timezone.utc) - timedelta(hours=cfg["lookback_hours"])
     log(f"Fetching {len(accounts)} account(s); cutoff = {cutoff.isoformat()}")
+    started = time.monotonic()  # monotonic pauses during sleep -> bounds AWAKE time
     all_tweets = []
     for i, account in enumerate(accounts):
+        if time.monotonic() - started > RUN_BUDGET_SECONDS:
+            log(f"Runtime budget hit after {i} account(s) — proceeding with "
+                f"{len(all_tweets)} tweet(s) so far")
+            break
         all_tweets.extend(fetch_account(account, cfg, cutoff))
         if i < len(accounts) - 1:
             time.sleep(REQUEST_SLEEP_SECONDS)
@@ -295,6 +315,121 @@ def parse_decisions(raw):
         except json.JSONDecodeError:
             return None
     return None
+
+
+# --------------------------------------------------------------------------
+# Dedup
+# --------------------------------------------------------------------------
+_STATUS_RE = re.compile(r"/status/(\d+)")
+
+
+def status_id(link):
+    """Extract the numeric tweet/status id from a Nitter link.
+
+    The status id is stable across days and Nitter instances, so it's the
+    right key for "have I already shown this exact post?". Falls back to the
+    full link if no id is found.
+    """
+    m = _STATUS_RE.search(link or "")
+    return m.group(1) if m else (link or "")
+
+
+def normalize_text(text):
+    """Lowercase, drop URLs / 'RT by @x:' prefixes / handles / punctuation,
+    collapse whitespace — so reworded copies compare as similar."""
+    t = (text or "").lower()
+    t = re.sub(r"https?://\S+", " ", t)
+    t = re.sub(r"^rt by @\w+:\s*", " ", t)
+    t = re.sub(r"@\w+", " ", t)
+    t = re.sub(r"[^a-z0-9\s]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def load_seen(cfg):
+    """Load and prune the seen-items store. Returns a list of records."""
+    if not os.path.exists(SEEN_PATH):
+        return []
+    try:
+        with open(SEEN_PATH, encoding="utf-8") as fh:
+            records = json.load(fh)
+    except (json.JSONDecodeError, OSError) as exc:
+        log(f"WARN: could not read {SEEN_PATH} ({exc}) — starting fresh")
+        return []
+    cutoff = (datetime.now().date() - timedelta(days=cfg["dedup_days"])).isoformat()
+    return [r for r in records if isinstance(r, dict) and r.get("date", "") >= cutoff]
+
+
+def save_seen(records):
+    """Persist the seen-items store (best effort)."""
+    try:
+        with open(SEEN_PATH, "w", encoding="utf-8") as fh:
+            json.dump(records, fh, ensure_ascii=False, indent=0)
+    except OSError as exc:
+        log(f"WARN: could not write {SEEN_PATH} ({exc})")
+
+
+def _token_jaccard(a_tokens, b_tokens):
+    """Word-set overlap — robust to reordering and small wording changes."""
+    if not a_tokens or not b_tokens:
+        return 0.0
+    inter = len(a_tokens & b_tokens)
+    return inter / len(a_tokens | b_tokens)
+
+
+def is_near_dup(text_norm, references, threshold):
+    """True if text_norm is highly similar to any reference string.
+
+    Blends a character-level ratio (catches near-verbatim repeats and RTs)
+    with word-set overlap (catches reordered / lightly reworded copies). This
+    is string-based: it reliably catches the same post reappearing, but won't
+    catch a heavy human paraphrase of the same news — that would need an LLM.
+    """
+    if len(text_norm) < DEDUP_MIN_LEN:
+        return False  # too short to fuzzy-match safely
+    a_tokens = set(text_norm.split())
+    for ref in references:
+        if not ref:
+            continue
+        ratio = difflib.SequenceMatcher(None, text_norm, ref).ratio()
+        jacc = _token_jaccard(a_tokens, set(ref.split()))
+        if max(ratio, jacc) >= threshold:
+            return True
+    return False
+
+
+def drop_exact_seen(tweets, seen):
+    """Drop tweets whose status id was already shown (exact repeats from the
+    overlapping lookback window). Done before classify to save Claude calls."""
+    seen_ids = {r.get("id") for r in seen}
+    fresh = [t for t in tweets if t["sid"] not in seen_ids]
+    dropped = len(tweets) - len(fresh)
+    if dropped:
+        log(f"Dedup: dropped {dropped} exact repeat(s) already shown")
+    return fresh
+
+
+def dedup_near(kept, seen, cfg):
+    """Drop reworded near-duplicates of items shown recently (or earlier in
+    this same run).
+
+    Returns (fresh_items, new_records); append new_records to the seen store
+    only after the digest is successfully sent.
+    """
+    today = datetime.now().date().isoformat()
+    refs = [r.get("text_norm", "") for r in seen]  # grows to catch within-run dups
+    fresh, new_records = [], []
+    n_near = 0
+    for t in kept:
+        tn = normalize_text(t["text"])
+        if is_near_dup(tn, refs, cfg["dedup_similarity"]):
+            n_near += 1
+            continue
+        fresh.append(t)
+        refs.append(tn)
+        new_records.append({"id": t["sid"], "text_norm": tn, "date": today})
+    if n_near:
+        log(f"Dedup: dropped {n_near} reworded near-duplicate(s)")
+    return fresh, new_records
 
 
 # --------------------------------------------------------------------------
@@ -411,6 +546,7 @@ def main():
     prompt = read_prompt()
     date_label = datetime.now().strftime("%a %b %-d, %Y")
 
+    seen = load_seen(cfg)
     tweets = fetch_all(accounts, cfg)
 
     # Nothing fetched: notify and exit.
@@ -424,6 +560,12 @@ def main():
             cfg,
         )
         return
+
+    # Drop exact repeats already shown (before classify, to save Claude calls).
+    tweets = drop_exact_seen(tweets, seen)
+    if not tweets:
+        log("Everything fetched was already shown — nothing new")
+        return  # quiet: a heartbeat email here would just be noise
 
     # Classify; on API error, fall back to emailing raw tweets.
     try:
@@ -439,19 +581,19 @@ def main():
         )
         return
 
+    # Drop reworded near-duplicates of recently shown items.
+    kept, new_records = dedup_near(kept, seen, cfg)
+
     if not kept:
-        log("Nothing passed the filter")
-        send_notice(
-            f"Twitter Digest — 0 items — {date_label}",
-            f"Fetched {len(tweets)} tweet(s) on {date_label}, but none matched "
-            "your filter.",
-            cfg,
-        )
-        return
+        log("Nothing new passed the filter")
+        return  # quiet: nothing worth a notice
 
     subject = f"Twitter Digest — {len(kept)} items — {date_label}"
     html_body, text_body = build_digest_bodies(kept)
-    send_email(subject, html_body, text_body, cfg)
+    if send_email(subject, html_body, text_body, cfg):
+        # Only remember items once we've actually delivered them, so a failed
+        # send doesn't silently suppress them next run.
+        save_seen(seen + new_records)
 
 
 if __name__ == "__main__":

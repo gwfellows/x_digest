@@ -1,9 +1,9 @@
 # Twitter Digest
 
 A lightweight daily digest tool. It monitors a configurable list of X/Twitter
-accounts via Nitter RSS, filters posts with Claude Haiku, and emails you a
-summary each morning. All configuration lives in plain-text files — no code
-editing required to change accounts or filtering behavior.
+accounts via Nitter RSS, filters posts with Claude, dedups against what you've
+already seen, and emails you a summary each morning. All configuration lives in
+plain-text files — no code editing required to change accounts or behavior.
 
 ## How it works
 
@@ -13,7 +13,10 @@ editing required to change accounts or filtering behavior.
 3. Sends posts to Claude (Sonnet by default) via the Claude Code CLI, in
    batches; Claude returns a KEEP/SKIP decision plus a one-line call-to-action
    for each kept post, based on your prompt.
-4. Emails the kept posts as a scannable, numbered list of call-to-action links
+4. Drops anything you've already been shown in the last `DEDUP_DAYS` days —
+   both exact repeats (the same post reappearing in the overlapping lookback
+   window) and reworded near-duplicates (RTs, light edits).
+5. Emails the kept posts as a scannable, numbered list of call-to-action links
    — each action sentence links to the original tweet (with a plain-text
    fallback).
 
@@ -59,6 +62,8 @@ gitignored so your secrets and personal profile stay private. The committed
 | `SMTP_USER` / `SMTP_PASS` | SMTP login. For Gmail, use an **App Password** |
 | `CLAUDE_BIN` | Optional. Path to the `claude` CLI if not on PATH |
 | `CLAUDE_MODEL` | Optional. Defaults to `claude-sonnet-4-6`. Use `claude-opus-4-8` for sharper judgment, or `haiku` to save usage |
+| `DEDUP_DAYS` | Optional. How long to remember shown items (default `7`) |
+| `DEDUP_SIMILARITY` | Optional. 0-1 near-duplicate strictness (default `0.70`); higher = fewer things treated as dups |
 
 > Gmail: enable 2FA, then create an App Password at
 > myaccount.google.com → Security → App passwords. Use that as `SMTP_PASS`.
@@ -113,12 +118,22 @@ Create the log directory first: `mkdir -p logs`.
 | Claude CLI error / not found | Emails the raw, unfiltered tweets as a fallback |
 | SMTP failure | Prints the digest to stdout (captured in the log) |
 | Malformed Claude output | Logs it and treats all posts as SKIP |
+| Run runs long / interrupted | After `RUN_BUDGET_SECONDS` of awake time it stops fetching and sends what it has, so it can't hang or block the next run |
 
 If the digest stops arriving, the most common cause is the Nitter instance
 being down. Swap `NITTER_BASE` in `config.env` to a working instance.
 
+## Deduplication
+
+Shown items are remembered in `seen.json` (gitignored) for `DEDUP_DAYS` days.
+Each run drops exact repeats (same post, matched by its status id — stable
+across days and Nitter instances) and reworded near-duplicates (RTs and light
+edits, matched by text similarity). It does **not** catch a heavy human
+paraphrase of the same news — that would need an LLM comparison. Delete
+`seen.json` to reset the memory. If nothing new survives dedup, no email is
+sent (the run is logged but stays quiet to avoid inbox noise).
+
 ## Non-goals
 
-No web UI, no database or tweet history, no cross-day deduplication (a post can
-appear twice if it falls in two 25-hour windows), no protected-account support,
-no automatic Nitter fallback rotation.
+No web UI, no protected-account support, no automatic Nitter fallback rotation,
+no semantic/paraphrase-level deduplication.
