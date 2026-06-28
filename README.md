@@ -7,18 +7,24 @@ plain-text files — no code editing required to change accounts or behavior.
 
 ## How it works
 
-1. Reads your account list (`accounts.txt`) and filter instructions (`prompt.txt`).
-2. Fetches each account's Nitter RSS feed, keeping posts from the last
-   `LOOKBACK_HOURS`.
-3. Sends posts to Claude (Sonnet by default) via the Claude Code CLI, in
-   batches; Claude returns a KEEP/SKIP decision plus a one-line call-to-action
-   for each kept post, based on your prompt.
-4. Drops anything you've already been shown in the last `DEDUP_DAYS` days —
-   both exact repeats (the same post reappearing in the overlapping lookback
-   window) and reworded near-duplicates (RTs, light edits).
-5. Emails the kept posts as a scannable, numbered list of call-to-action links
-   — each action sentence links to the original tweet (with a plain-text
-   fallback).
+Every run is a durable pipeline backed by a small SQLite queue (`digest.db`).
+Each tweet moves through `pending → classified → delivered`, and work is
+committed after every step — so a run interrupted partway (e.g. the laptop
+sleeps) just resumes where it left off on the next run. Nothing is dropped or
+shown twice.
+
+1. **Fetch + enqueue** — reads your accounts (`accounts.txt`), fetches each
+   Nitter RSS feed (posts from the last `LOOKBACK_HOURS`), and inserts new ones
+   into the queue as `pending`. Exact repeats and reworded near-duplicates are
+   dropped here.
+2. **Classify** — sends `pending` tweets to Claude (Sonnet by default) via the
+   Claude Code CLI in batches, using your `prompt.txt`. Each batch's KEEP/SKIP
+   decisions and one-line call-to-action are committed before moving on. A
+   batch that fails (timeout/crash) stays `pending` and is retried next run.
+3. **Deliver** — once the queue is fully classified, emails the kept posts as a
+   scannable, numbered list of call-to-action links (each links to the original
+   tweet). If some tweets are still `pending`, it holds the digest so it arrives
+   complete (see Delivery below).
 
 ## Claude access (no API key needed)
 
@@ -63,7 +69,7 @@ gitignored so your secrets and personal profile stay private. The committed
 | `CLAUDE_BIN` | Optional. Path to the `claude` CLI if not on PATH |
 | `CLAUDE_MODEL` | Optional. Defaults to `claude-sonnet-4-6`. Use `claude-opus-4-8` for sharper judgment, or `haiku` to save usage |
 | `DEDUP_DAYS` | Optional. How long to remember shown items (default `7`) |
-| `DEDUP_SIMILARITY` | Optional. 0-1 near-duplicate strictness (default `0.70`); higher = fewer things treated as dups |
+| `DEDUP_SIMILARITY` | Optional. 0-1 near-duplicate strictness (default `0.80`); higher = fewer things treated as dups |
 
 > Gmail: enable 2FA, then create an App Password at
 > myaccount.google.com → Security → App passwords. Use that as `SMTP_PASS`.
@@ -114,24 +120,37 @@ Create the log directory first: `mkdir -p logs`.
 | Failure | Behavior |
 |---|---|
 | A Nitter feed is unreachable | Logs it, skips that account, continues |
-| All accounts fail | Sends a "nothing fetched — check Nitter" email |
-| Claude CLI error / not found | Emails the raw, unfiltered tweets as a fallback |
-| SMTP failure | Prints the digest to stdout (captured in the log) |
-| Malformed Claude output | Logs it and treats all posts as SKIP |
-| Run runs long / interrupted | After `RUN_BUDGET_SECONDS` of awake time it stops fetching and sends what it has, so it can't hang or block the next run |
+| Nothing fetched and queue empty | Sends a "nothing fetched — check Nitter" email |
+| A classify batch fails (timeout/crash) | Those tweets stay `pending` and are retried next run — never dropped |
+| Claude CLI missing entirely | Sends a short notice; all pending work is kept for the next run |
+| SMTP failure | Prints the digest to stdout; tweets stay undelivered and retry next run |
+| Fetch runs long / interrupted | After `RUN_BUDGET_SECONDS` of awake time it stops fetching; already-queued work is unaffected |
 
 If the digest stops arriving, the most common cause is the Nitter instance
 being down. Swap `NITTER_BASE` in `config.env` to a working instance.
 
+## Durability & delivery
+
+Because the laptop is often asleep at 7am, runs frequently get interrupted
+mid-classification. The SQLite queue (`digest.db`) makes that safe: a tweet is
+only marked done once its step actually completes, so an interrupted run loses
+nothing — the next run picks up the `pending` leftovers.
+
+Delivery waits for completeness: the digest is sent only once the queue is
+**fully classified**, so you get one clean email rather than a half-finished
+one. If a run can't finish classifying today (e.g. you close the lid), the
+stragglers carry into the next run and arrive in that digest — a little later,
+never dropped. A safety valve (`DELIVER_FLUSH_HOURS`, default 36) releases any
+KEEP that's waited too long, so nothing sits undelivered forever.
+
 ## Deduplication
 
-Shown items are remembered in `seen.json` (gitignored) for `DEDUP_DAYS` days.
-Each run drops exact repeats (same post, matched by its status id — stable
-across days and Nitter instances) and reworded near-duplicates (RTs and light
-edits, matched by text similarity). It does **not** catch a heavy human
-paraphrase of the same news — that would need an LLM comparison. Delete
-`seen.json` to reset the memory. If nothing new survives dedup, no email is
-sent (the run is logged but stays quiet to avoid inbox noise).
+The queue is also the dedup memory (kept for `DEDUP_DAYS` days). Each tweet is
+dropped at enqueue if it's an exact repeat (same status id — stable across days
+and Nitter instances) or a reworded near-duplicate (RTs and light edits,
+matched by text similarity). It does **not** catch a heavy human paraphrase of
+the same news — that would need an LLM comparison. Delete `digest.db` to reset
+everything. If nothing new survives, no email is sent (logged but quiet).
 
 ## Non-goals
 

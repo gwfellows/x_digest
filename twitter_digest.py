@@ -2,13 +2,18 @@
 """Twitter (X) digest tool.
 
 Monitors a list of X/Twitter accounts via Nitter RSS, filters posts with
-Claude Haiku, and emails a daily digest. All user-facing configuration lives
-in plain-text files (accounts.txt, prompt.txt, config.env) — no code edits
+Claude, and emails a daily digest. All user-facing configuration lives in
+plain-text files (accounts.txt, prompt.txt, config.env) — no code edits
 needed to change behavior.
 
 Classification runs via the Claude Code CLI in non-interactive mode
 (`claude -p`), so it draws from your Claude subscription's usage limits
 rather than a paid API key.
+
+Durability: every tweet flows through a small SQLite queue
+(fetched -> classified -> delivered). Work is committed after each step, so a
+run interrupted by sleep simply resumes where it left off — nothing is ever
+dropped or shown twice.
 """
 
 import difflib
@@ -18,6 +23,7 @@ import os
 import re
 import shutil
 import smtplib
+import sqlite3
 import subprocess
 import sys
 import time
@@ -41,7 +47,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.env")
 ACCOUNTS_PATH = os.path.join(BASE_DIR, "accounts.txt")
 PROMPT_PATH = os.path.join(BASE_DIR, "prompt.txt")
-SEEN_PATH = os.path.join(BASE_DIR, "seen.json")  # dedup memory across runs
+DB_PATH = os.path.join(BASE_DIR, "digest.db")  # durable queue + dedup memory
 
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-4-6"
 CLAUDE_TIMEOUT_SECONDS = 240
@@ -57,6 +63,11 @@ DEDUP_MIN_LEN = 50         # skip fuzzy matching on very short texts (false-matc
 # Runtime budget: cap awake fetch time so a slow/interrupted run ends itself
 # and emails what it has, instead of lingering and blocking the next run.
 RUN_BUDGET_SECONDS = 1800   # 30 minutes
+
+# Delivery (design B): wait until the queue is fully classified before sending
+# one clean digest, EXCEPT flush KEEPs that have waited this long regardless,
+# so nothing ever sits undelivered forever.
+DELIVER_FLUSH_HOURS = 36
 
 
 def log(msg):
@@ -221,58 +232,64 @@ def fetch_all(accounts, cfg):
 # --------------------------------------------------------------------------
 # Classify
 # --------------------------------------------------------------------------
-def classify(tweets, prompt, cfg):
-    """Ask Claude which tweets to keep. Returns kept tweets with reasons.
+def classify_pending(conn, prompt, cfg):
+    """Classify all pending rows in batches, committing after each batch.
 
-    Runs the Claude Code CLI in non-interactive mode (`claude -p`), which uses
-    your Claude subscription's usage limits — no API key required. Raises on
-    failure so the caller can send a fallback email.
+    Each tweet is decided (KEEP/SKIP) and written to the store before moving
+    on, so a batch that fails (timeout/crash/parse) simply leaves its tweets
+    pending to be retried on a later run — nothing is dropped, nothing is
+    classified twice. Raises only if the claude CLI is missing entirely.
+    Returns (n_decided_this_run, n_still_pending).
     """
-    claude_bin = cfg["claude_bin"]
-    if shutil.which(claude_bin) is None:
+    if shutil.which(cfg["claude_bin"]) is None:
         raise RuntimeError(
-            f"'{claude_bin}' not found on PATH. Install Claude Code and log in "
-            "with your subscription (or set CLAUDE_BIN in config.env)."
+            f"'{cfg['claude_bin']}' not found on PATH. Install Claude Code and "
+            "log in with your subscription (or set CLAUDE_BIN in config.env)."
         )
 
-    # Classify in batches: smaller calls keep Claude focused and avoid output
-    # truncation when there are hundreds of tweets.
+    rows = pending_rows(conn)
+    if not rows:
+        log("Classify: nothing pending")
+        return 0, 0
+
     batches = [
-        tweets[i : i + CLASSIFY_BATCH_SIZE]
-        for i in range(0, len(tweets), CLASSIFY_BATCH_SIZE)
+        rows[i : i + CLASSIFY_BATCH_SIZE]
+        for i in range(0, len(rows), CLASSIFY_BATCH_SIZE)
     ]
-    keep_map = {}   # id -> {"reason", "cta"}
-    batch_failures = 0
+    log(f"Classify: {len(rows)} pending in {len(batches)} batch(es)")
+    n_decided = 0
     for n, batch in enumerate(batches, start=1):
-        decisions = classify_batch(batch, prompt, cfg)
+        items = [
+            {"id": r["sid"], "account": r["account"], "text": r["text"]}
+            for r in batch
+        ]
+        decisions = classify_batch(items, prompt, cfg)
         if decisions is None:
-            batch_failures += 1
-            log(f"  batch {n}/{len(batches)}: could not parse output — skipped")
+            log(f"  batch {n}/{len(batches)}: failed — left pending for next run")
             continue
+        batch_sids = {r["sid"] for r in batch}
+        results = []  # (decision, reason, cta, sid)
         for d in decisions:
             if not isinstance(d, dict):
                 continue
-            if str(d.get("decision", "")).upper() == "KEEP":
-                keep_map[str(d.get("id"))] = {
-                    "reason": d.get("reason", "") or "kept",
-                    "cta": (d.get("call_to_action") or "").strip(),
-                }
-        log(f"  batch {n}/{len(batches)}: {len(batch)} in, kept so far {len(keep_map)}")
+            sid = str(d.get("id"))
+            if sid not in batch_sids:
+                continue
+            decision = "KEEP" if str(d.get("decision", "")).upper() == "KEEP" else "SKIP"
+            results.append(
+                (decision, d.get("reason", "") or "",
+                 (d.get("call_to_action") or "").strip(), sid)
+            )
+        mark_classified(conn, results)
+        conn.commit()  # checkpoint: these tweets are now durably decided
+        n_decided += len(results)
+        n_keep = sum(1 for r in results if r[0] == "KEEP")
+        log(f"  batch {n}/{len(batches)}: {len(batch)} in, {len(results)} decided "
+            f"({n_keep} keep)")
 
-    # If every batch failed to parse, raise so the caller sends a raw fallback.
-    if batches and batch_failures == len(batches):
-        raise RuntimeError("all classification batches failed to parse")
-
-    kept = []
-    for tweet in tweets:
-        info = keep_map.get(tweet["id"])
-        if info:
-            tweet = dict(tweet)
-            tweet["reason"] = info["reason"]
-            tweet["cta"] = info["cta"]
-            kept.append(tweet)
-    log(f"Claude kept {len(kept)} of {len(tweets)} tweet(s)")
-    return kept
+    remaining = count_pending(conn)
+    log(f"Classify: {n_decided} decided this run, {remaining} still pending")
+    return n_decided, remaining
 
 
 def classify_batch(batch, prompt, cfg):
@@ -287,13 +304,22 @@ def classify_batch(batch, prompt, cfg):
         + json.dumps(payload, ensure_ascii=False)
     )
     cmd = [cfg["claude_bin"], "-p", "--model", cfg["claude_model"]]
-    proc = subprocess.run(
-        cmd,
-        input=full_prompt,
-        capture_output=True,
-        text=True,
-        timeout=CLAUDE_TIMEOUT_SECONDS,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=full_prompt,
+            capture_output=True,
+            text=True,
+            timeout=CLAUDE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        # Usually the laptop slept mid-call and the API connection died.
+        # Skip this batch instead of aborting the whole run.
+        log(f"  claude timed out after {CLAUDE_TIMEOUT_SECONDS}s — skipping batch")
+        return None
+    except Exception as exc:  # noqa: BLE001
+        log(f"  claude call failed ({exc}) — skipping batch")
+        return None
     if proc.returncode != 0:
         log(f"  claude exited {proc.returncode}: {proc.stderr.strip()[:300]}")
         return None
@@ -345,29 +371,6 @@ def normalize_text(text):
     return re.sub(r"\s+", " ", t).strip()
 
 
-def load_seen(cfg):
-    """Load and prune the seen-items store. Returns a list of records."""
-    if not os.path.exists(SEEN_PATH):
-        return []
-    try:
-        with open(SEEN_PATH, encoding="utf-8") as fh:
-            records = json.load(fh)
-    except (json.JSONDecodeError, OSError) as exc:
-        log(f"WARN: could not read {SEEN_PATH} ({exc}) — starting fresh")
-        return []
-    cutoff = (datetime.now().date() - timedelta(days=cfg["dedup_days"])).isoformat()
-    return [r for r in records if isinstance(r, dict) and r.get("date", "") >= cutoff]
-
-
-def save_seen(records):
-    """Persist the seen-items store (best effort)."""
-    try:
-        with open(SEEN_PATH, "w", encoding="utf-8") as fh:
-            json.dump(records, fh, ensure_ascii=False, indent=0)
-    except OSError as exc:
-        log(f"WARN: could not write {SEEN_PATH} ({exc})")
-
-
 def _token_jaccard(a_tokens, b_tokens):
     """Word-set overlap — robust to reordering and small wording changes."""
     if not a_tokens or not b_tokens:
@@ -397,39 +400,142 @@ def is_near_dup(text_norm, references, threshold):
     return False
 
 
-def drop_exact_seen(tweets, seen):
-    """Drop tweets whose status id was already shown (exact repeats from the
-    overlapping lookback window). Done before classify to save Claude calls."""
-    seen_ids = {r.get("id") for r in seen}
-    fresh = [t for t in tweets if t["sid"] not in seen_ids]
-    dropped = len(tweets) - len(fresh)
-    if dropped:
-        log(f"Dedup: dropped {dropped} exact repeat(s) already shown")
-    return fresh
+# --------------------------------------------------------------------------
+# Durable store (SQLite)
+#
+# One table, `tweets`, keyed by status id. status moves pending -> classified
+# -> delivered. The store is also the dedup memory: a status id already present
+# is an exact repeat; recent text_norms are compared for near-duplicates.
+# --------------------------------------------------------------------------
+def db_connect():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")  # crash-safe, survives interruptions
+    return conn
 
 
-def dedup_near(kept, seen, cfg):
-    """Drop reworded near-duplicates of items shown recently (or earlier in
-    this same run).
+def db_init(conn):
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS tweets (
+            sid          TEXT PRIMARY KEY,
+            account      TEXT NOT NULL,
+            text         TEXT NOT NULL,
+            link         TEXT,
+            dt           TEXT,
+            text_norm    TEXT,
+            status       TEXT NOT NULL DEFAULT 'pending',
+            decision     TEXT,
+            reason       TEXT,
+            cta          TEXT,
+            first_seen   TEXT NOT NULL,
+            delivered_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_status ON tweets(status);
+        """
+    )
+    conn.commit()
 
-    Returns (fresh_items, new_records); append new_records to the seen store
-    only after the digest is successfully sent.
-    """
-    today = datetime.now().date().isoformat()
-    refs = [r.get("text_norm", "") for r in seen]  # grows to catch within-run dups
-    fresh, new_records = [], []
-    n_near = 0
-    for t in kept:
+
+def db_prune(conn, cfg):
+    """Drop finished rows (delivered, or classified-SKIP) older than the dedup
+    window. Pending and undelivered KEEPs are never pruned — they're work."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=cfg["dedup_days"])).isoformat()
+    cur = conn.execute(
+        "DELETE FROM tweets WHERE first_seen < ? AND "
+        "(status='delivered' OR (status='classified' AND decision='SKIP'))",
+        (cutoff,),
+    )
+    conn.commit()
+    if cur.rowcount:
+        log(f"Pruned {cur.rowcount} old item(s) from the store")
+
+
+def enqueue(conn, tweets, cfg):
+    """Insert newly-seen tweets as 'pending'. Skips exact repeats (status id
+    already stored) and reworded near-duplicates of recent items."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=cfg["dedup_days"])).isoformat()
+    refs = [
+        r["text_norm"]
+        for r in conn.execute(
+            "SELECT text_norm FROM tweets WHERE first_seen >= ?", (cutoff,)
+        )
+        if r["text_norm"]
+    ]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    n_new = n_exact = n_near = 0
+    for t in tweets:
+        sid = t["sid"]
+        if conn.execute("SELECT 1 FROM tweets WHERE sid=?", (sid,)).fetchone():
+            n_exact += 1
+            continue
         tn = normalize_text(t["text"])
         if is_near_dup(tn, refs, cfg["dedup_similarity"]):
             n_near += 1
             continue
-        fresh.append(t)
+        dt_iso = t["dt"].isoformat() if t.get("dt") else None
+        conn.execute(
+            "INSERT INTO tweets (sid, account, text, link, dt, text_norm, "
+            "status, first_seen) VALUES (?,?,?,?,?,?, 'pending', ?)",
+            (sid, t["account"], t["text"], t.get("link", ""), dt_iso, tn, now_iso),
+        )
         refs.append(tn)
-        new_records.append({"id": t["sid"], "text_norm": tn, "date": today})
-    if n_near:
-        log(f"Dedup: dropped {n_near} reworded near-duplicate(s)")
-    return fresh, new_records
+        n_new += 1
+    conn.commit()
+    if n_exact or n_near:
+        log(f"Dedup: skipped {n_exact} exact + {n_near} near-duplicate(s) at enqueue")
+    log(f"Enqueued {n_new} new tweet(s)")
+    return n_new
+
+
+def pending_rows(conn):
+    return conn.execute(
+        "SELECT * FROM tweets WHERE status='pending' ORDER BY dt"
+    ).fetchall()
+
+
+def count_pending(conn):
+    return conn.execute(
+        "SELECT COUNT(*) AS c FROM tweets WHERE status='pending'"
+    ).fetchone()["c"]
+
+
+def mark_classified(conn, results):
+    """results: list of (decision, reason, cta, sid). Caller commits."""
+    conn.executemany(
+        "UPDATE tweets SET status='classified', decision=?, reason=?, cta=? "
+        "WHERE sid=?",
+        results,
+    )
+
+
+def undelivered_keeps(conn):
+    return conn.execute(
+        "SELECT * FROM tweets WHERE status='classified' AND decision='KEEP' "
+        "ORDER BY dt"
+    ).fetchall()
+
+
+def mark_delivered(conn, sids):
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn.executemany(
+        "UPDATE tweets SET status='delivered', delivered_at=? WHERE sid=?",
+        [(now_iso, s) for s in sids],
+    )
+    conn.commit()
+
+
+def row_to_item(row):
+    """Turn a DB row into the dict shape build_digest_bodies expects."""
+    dt = datetime.fromisoformat(row["dt"]) if row["dt"] else datetime.now(timezone.utc)
+    return {
+        "account": row["account"],
+        "text": row["text"],
+        "link": row["link"] or "",
+        "dt": dt,
+        "cta": row["cta"] or "",
+        "reason": row["reason"] or "",
+    }
 
 
 # --------------------------------------------------------------------------
@@ -546,54 +652,74 @@ def main():
     prompt = read_prompt()
     date_label = datetime.now().strftime("%a %b %-d, %Y")
 
-    seen = load_seen(cfg)
-    tweets = fetch_all(accounts, cfg)
+    conn = db_connect()
+    db_init(conn)
+    db_prune(conn, cfg)
+    try:
+        run_pipeline(conn, accounts, prompt, cfg, date_label)
+    finally:
+        conn.close()
 
-    # Nothing fetched: notify and exit.
-    if not tweets:
-        log("No tweets fetched across all accounts")
+
+def run_pipeline(conn, accounts, prompt, cfg, date_label):
+    # 1. Fetch + durably enqueue. Dedup happens here.
+    tweets = fetch_all(accounts, cfg)
+    enqueue(conn, tweets, cfg)
+
+    # Outage signal: nothing fetched AND no outstanding work in the queue.
+    if not tweets and count_pending(conn) == 0 and not undelivered_keeps(conn):
+        log("No tweets fetched and the queue is empty")
         send_notice(
             "Twitter Digest — nothing fetched",
-            f"No tweets were fetched on {date_label}. The Nitter instance "
-            f"({cfg['nitter_base']}) may be down — try swapping NITTER_BASE "
-            "in config.env.",
+            f"No tweets were fetched on {date_label} and the queue is empty. "
+            f"The Nitter instance ({cfg['nitter_base']}) may be down — try "
+            "swapping NITTER_BASE in config.env.",
             cfg,
         )
         return
 
-    # Drop exact repeats already shown (before classify, to save Claude calls).
-    tweets = drop_exact_seen(tweets, seen)
-    if not tweets:
-        log("Everything fetched was already shown — nothing new")
-        return  # quiet: a heartbeat email here would just be noise
-
-    # Classify; on API error, fall back to emailing raw tweets.
+    # 2. Classify all pending, checkpointing each batch. Failed batches stay
+    #    pending and resume on the next run — nothing is dropped.
     try:
-        kept = classify(tweets, prompt, cfg)
-    except Exception as exc:  # noqa: BLE001
-        log(f"Claude classification failed ({exc}) — sending raw fallback")
-        html_body, text_body = build_digest_bodies(tweets)
-        send_email(
-            f"Twitter Digest (UNFILTERED) — {len(tweets)} items — {date_label}",
-            html_body,
-            text_body,
+        _, remaining = classify_pending(conn, prompt, cfg)
+    except Exception as exc:  # noqa: BLE001 — e.g. claude CLI missing
+        log(f"Classification unavailable ({exc}) — pending kept for next run")
+        send_notice(
+            f"Twitter Digest — classification unavailable — {date_label}",
+            f"Couldn't run Claude classification ({exc}). Pending tweets are "
+            "saved in the queue and will be classified on the next run — "
+            "nothing is lost. Check that the 'claude' CLI works and is logged in.",
             cfg,
         )
         return
 
-    # Drop reworded near-duplicates of recently shown items.
-    kept, new_records = dedup_near(kept, seen, cfg)
+    # 3. Deliver (design B): hold the digest until the queue is fully
+    #    classified, so it arrives complete. A flush valve releases KEEPs that
+    #    have waited too long, so nothing sits undelivered forever.
+    keeps = undelivered_keeps(conn)
+    if not keeps:
+        log(f"Nothing to deliver ({remaining} still pending)")
+        return
 
-    if not kept:
-        log("Nothing new passed the filter")
-        return  # quiet: nothing worth a notice
+    if remaining == 0:
+        why = "queue fully classified"
+    else:
+        oldest = min(datetime.fromisoformat(r["first_seen"]) for r in keeps)
+        age_h = (datetime.now(timezone.utc) - oldest).total_seconds() / 3600
+        if age_h >= DELIVER_FLUSH_HOURS:
+            why = f"flush valve, oldest KEEP {age_h:.0f}h old"
+        else:
+            log(f"Holding {len(keeps)} KEEP(s); {remaining} still pending — "
+                "will deliver one clean digest once the queue drains")
+            return
 
-    subject = f"Twitter Digest — {len(kept)} items — {date_label}"
-    html_body, text_body = build_digest_bodies(kept)
+    items = [row_to_item(r) for r in keeps]
+    subject = f"Twitter Digest — {len(items)} items — {date_label}"
+    html_body, text_body = build_digest_bodies(items)
+    log(f"Delivering {len(items)} item(s) ({why})")
     if send_email(subject, html_body, text_body, cfg):
-        # Only remember items once we've actually delivered them, so a failed
-        # send doesn't silently suppress them next run.
-        save_seen(seen + new_records)
+        # Mark delivered only after a successful send, so a failed send retries.
+        mark_delivered(conn, [r["sid"] for r in keeps])
 
 
 if __name__ == "__main__":

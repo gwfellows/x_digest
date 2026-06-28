@@ -10,6 +10,8 @@ com.grant.twitterdigest.plist
 .DS_Store
 
 # Runtime / build
+digest.db
+digest.db-*
 seen.json
 logs/
 __pycache__/
