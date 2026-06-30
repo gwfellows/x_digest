@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  macOS LaunchAgent template for the Twitter digest.
+
+  To use:
+  1. Replace every /ABSOLUTE/PATH/TO/x_digest with your real project path
+     (run `pwd` inside the project folder to get it).
+  2. Optionally rename the Label and this file to your own reverse-DNS id.
+  3. Install and load it:
+        mkdir -p /ABSOLUTE/PATH/TO/x_digest/logs
+        cp com.example.twitterdigest.plist ~/Library/LaunchAgents/
+        launchctl load -w ~/Library/LaunchAgents/com.example.twitterdigest.plist
+  4. After editing the plist later, reload with:
+        launchctl unload ~/Library/LaunchAgents/com.example.twitterdigest.plist
+        launchctl load   -w ~/Library/LaunchAgents/com.example.twitterdigest.plist
+
+  Notes:
+  - Use ABSOLUTE paths everywhere; launchd has a minimal environment.
+  - Point ProgramArguments at the venv's python (.venv/bin/python3).
+  - Set CLAUDE_BIN in config.env to the output of `which claude` so launchd
+    can find the CLI (its PATH differs from your shell's).
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.twitterdigest</string>
+
+    <!-- venv python + the digest script (absolute paths) -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/ABSOLUTE/PATH/TO/x_digest/.venv/bin/python3</string>
+        <string>/ABSOLUTE/PATH/TO/x_digest/twitter_digest.py</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/ABSOLUTE/PATH/TO/x_digest</string>
+
+    <!-- Fire at 7am, 10am, and 1pm. The 7am run is the goal; the later two are
+         backstops in case the laptop was asleep/mid-wake at 7am and the run
+         died. Dedup + the durable queue make extra runs safe: whichever run
+         succeeds delivers the digest, the rest find nothing new and stay quiet. -->
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict>
+            <key>Hour</key>
+            <integer>7</integer>
+            <key>Minute</key>
+            <integer>0</integer>
+        </dict>
+        <dict>
+            <key>Hour</key>
+            <integer>10</integer>
+            <key>Minute</key>
+            <integer>0</integer>
+        </dict>
+        <dict>
+            <key>Hour</key>
+            <integer>13</integer>
+            <key>Minute</key>
+            <integer>0</integer>
+        </dict>
+    </array>
+
+    <!-- Don't run the moment it's loaded; wait for the scheduled time. -->
+    <key>RunAtLoad</key>
+    <false/>
+
+    <!-- launchd has a minimal PATH; add common locations so `claude` resolves.
+         CLAUDE_BIN in config.env is the authoritative fallback. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/YOUR_USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/ABSOLUTE/PATH/TO/x_digest/logs/digest.log</string>
+    <key>StandardErrorPath</key>
+    <string>/ABSOLUTE/PATH/TO/x_digest/logs/digest.log</string>
+</dict>
+</plist>

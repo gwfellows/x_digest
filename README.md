@@ -24,32 +24,35 @@ shown twice.
 3. **Deliver** — once the queue is fully classified, emails the kept posts as a
    scannable, numbered list of call-to-action links (each links to the original
    tweet). If some tweets are still `pending`, it holds the digest so it arrives
-   complete (see Delivery below).
+   complete (see [Durability & delivery](#durability--delivery) below).
 
 ## Claude access (no API key needed)
 
 Classification runs through the Claude Code CLI (`claude -p`), so it uses your
 **Claude subscription's usage limits** — you do **not** need an Anthropic API
-key or prepaid credits. One quick classification call per day is negligible
-against your plan.
+key or prepaid credits. Each run makes a few small batched calls (40 tweets
+each), which is negligible against your plan.
 
 1. Install Claude Code: https://code.claude.com/docs
 2. Log in once with your Pro/Max plan: run `claude` and follow the sign-in
    prompt (or `claude login`).
-3. Confirm it's on your PATH: `claude --version`. If it lives somewhere cron
-   can't see, set `CLAUDE_BIN` to its full path in `config.env`.
+3. Confirm it's on your PATH: `claude --version`. If it lives somewhere
+   cron/launchd can't see, set `CLAUDE_BIN` to its full path in `config.env`.
 
 ## Setup
 
 ```bash
+python3 -m venv .venv                  # a venv avoids macOS's "externally-managed
+source .venv/bin/activate              #   environment" pip error and pins one interpreter
 pip install -r requirements.txt        # feedparser, python-dotenv, requests
 cp config.env.example   config.env     # then edit with your values
 cp accounts.example.txt accounts.txt   # then edit with the accounts you follow
-cp prompt.example.txt   prompt.txt      # then tailor to yourself
+cp prompt.example.txt   prompt.txt     # then tailor to yourself
 ```
 
-The three working files (`config.env`, `accounts.txt`, `prompt.txt`) are
-gitignored so your secrets and personal profile stay private. The committed
+(`sqlite3` is part of the Python standard library, so there's nothing else to
+install.) The three working files (`config.env`, `accounts.txt`, `prompt.txt`)
+are gitignored so your secrets and personal profile stay private. The committed
 `*.example.*` files are templates for anyone cloning the repo.
 
 - **`config.env`** — secrets and settings (see below).
@@ -80,7 +83,7 @@ Before relying on the digest, send one test email to confirm SMTP / your
 Gmail App Password works:
 
 ```bash
-python3 send_test_email.py
+python3 send_test_email.py        # with the venv active (or .venv/bin/python3)
 ```
 
 You should receive a short "SMTP setup works" email. If it fails, the SMTP
@@ -102,15 +105,42 @@ new one if that happens.
 ## Run
 
 ```bash
-python3 twitter_digest.py
+python3 twitter_digest.py         # with the venv active (or .venv/bin/python3)
 ```
 
-## Schedule (cron)
+## Scheduling
 
-Run every morning at 7am on a Raspberry Pi or any always-on machine:
+The script re-reads `accounts.txt`, `prompt.txt`, and `config.env` on every
+run, so you never need to reload the scheduler after editing those — only after
+changing the schedule itself.
+
+### macOS (launchd — recommended for a laptop)
+
+A laptop is usually asleep at 7am. launchd runs a missed job when the Mac next
+wakes, and because the run is idempotent (durable queue + dedup) it's safe to
+schedule **several times a day** — whichever run succeeds delivers the digest,
+and the rest find nothing new and stay quiet. This is the fix for the common
+case where a single run dies during the sleep→wake transition.
+
+A ready-made template is included: **`com.example.twitterdigest.plist`**. Copy
+it, replace every `/ABSOLUTE/PATH/TO/x_digest` (and `YOUR_USERNAME`) with your
+real paths, then install it:
+
+```bash
+mkdir -p logs
+cp com.example.twitterdigest.plist ~/Library/LaunchAgents/
+launchctl load -w ~/Library/LaunchAgents/com.example.twitterdigest.plist
+```
+
+It already fires at 7am/10am/1pm. Use **absolute paths** (launchd has a minimal
+environment), keep `ProgramArguments` pointed at `.venv/bin/python3`, and set
+`CLAUDE_BIN` in `config.env` to the output of `which claude` so launchd can find
+the CLI. After any plist edit, reload with `launchctl unload` then `load`.
+
+### Linux / always-on machine (cron)
 
 ```cron
-0 7 * * * cd /path/to/twitter_digest && python3 twitter_digest.py >> logs/digest.log 2>&1
+0 7 * * * cd /path/to/twitter_digest && .venv/bin/python3 twitter_digest.py >> logs/digest.log 2>&1
 ```
 
 Create the log directory first: `mkdir -p logs`.
