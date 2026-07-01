@@ -525,6 +525,23 @@ def mark_delivered(conn, sids):
     conn.commit()
 
 
+def delivered_today(conn):
+    """True if a digest has already been delivered on the current local day.
+
+    Caps delivery at one email per day: extra scheduled runs still fetch and
+    classify, but their keeps wait for tomorrow's first delivery rather than
+    triggering a second email.
+    """
+    row = conn.execute(
+        "SELECT delivered_at FROM tweets WHERE delivered_at IS NOT NULL "
+        "ORDER BY delivered_at DESC LIMIT 1"
+    ).fetchone()
+    if not row or not row["delivered_at"]:
+        return False
+    last_local = datetime.fromisoformat(row["delivered_at"]).astimezone().date()
+    return last_local == datetime.now().astimezone().date()
+
+
 def row_to_item(row):
     """Turn a DB row into the dict shape build_digest_bodies expects."""
     dt = datetime.fromisoformat(row["dt"]) if row["dt"] else datetime.now(timezone.utc)
@@ -699,6 +716,12 @@ def run_pipeline(conn, accounts, prompt, cfg, date_label):
     keeps = undelivered_keeps(conn)
     if not keeps:
         log(f"Nothing to deliver ({remaining} still pending)")
+        return
+
+    # One email per day: if a digest already went out today, later runs hold
+    # their keeps for tomorrow's first delivery instead of sending again.
+    if delivered_today(conn):
+        log(f"Already delivered today — holding {len(keeps)} keep(s) for tomorrow")
         return
 
     if remaining == 0:

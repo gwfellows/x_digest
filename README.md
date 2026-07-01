@@ -173,6 +173,12 @@ stragglers carry into the next run and arrive in that digest — a little later,
 never dropped. A safety valve (`DELIVER_FLUSH_HOURS`, default 36) releases any
 KEEP that's waited too long, so nothing sits undelivered forever.
 
+**At most one email per day.** The schedule fires several times (see Scheduling)
+for reliability, but only the day's *first* successful run delivers. Later runs
+still fetch and classify — so nothing is missed — but they hold their keeps for
+the next day's first delivery instead of sending a second email. A normal day is
+one digest; opportunities that appear after it simply lead the next day's.
+
 ## Deduplication
 
 The queue is also the dedup memory (kept for `DEDUP_DAYS` days). Each tweet is
