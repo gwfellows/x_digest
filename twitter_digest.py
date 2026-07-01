@@ -268,7 +268,9 @@ def classify_pending(conn, prompt, cfg):
             log(f"  batch {n}/{len(batches)}: failed — left pending for next run")
             continue
         batch_sids = {r["sid"] for r in batch}
+        sid_account = {r["sid"]: r["account"] for r in batch}
         results = []  # (decision, reason, cta, sid)
+        keeps_by_account = {}
         for d in decisions:
             if not isinstance(d, dict):
                 continue
@@ -280,7 +282,11 @@ def classify_pending(conn, prompt, cfg):
                 (decision, d.get("reason", "") or "",
                  (d.get("call_to_action") or "").strip(), sid)
             )
+            if decision == "KEEP":
+                acct = sid_account[sid]
+                keeps_by_account[acct] = keeps_by_account.get(acct, 0) + 1
         mark_classified(conn, results)
+        bump_account_keeps(conn, keeps_by_account)
         conn.commit()  # checkpoint: these tweets are now durably decided
         n_decided += len(results)
         n_keep = sum(1 for r in results if r[0] == "KEEP")
@@ -432,9 +438,45 @@ def db_init(conn):
             delivered_at TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_status ON tweets(status);
+
+        -- Long-term, per-account tallies. Survives pruning of the tweets
+        -- table, so it accumulates over months for later "which accounts to
+        -- cut?" analysis. tweets = distinct posts seen; keeps = how many the
+        -- filter kept.
+        CREATE TABLE IF NOT EXISTS account_stats (
+            account    TEXT PRIMARY KEY,
+            tweets     INTEGER NOT NULL DEFAULT 0,
+            keeps      INTEGER NOT NULL DEFAULT 0,
+            first_seen TEXT,
+            last_seen  TEXT
+        );
         """
     )
     conn.commit()
+
+
+def bump_account_tweets(conn, counts):
+    """counts: {account: n_new_posts}. Adds to the running per-account total."""
+    now = datetime.now(timezone.utc).isoformat()
+    for account, n in counts.items():
+        conn.execute(
+            "INSERT INTO account_stats (account, tweets, keeps, first_seen, last_seen) "
+            "VALUES (?, ?, 0, ?, ?) "
+            "ON CONFLICT(account) DO UPDATE SET "
+            "  tweets = tweets + excluded.tweets, "
+            "  last_seen = excluded.last_seen, "
+            "  first_seen = COALESCE(first_seen, excluded.first_seen)",
+            (account, n, now, now),
+        )
+
+
+def bump_account_keeps(conn, counts):
+    """counts: {account: n_kept}. Adds to the running per-account keep total."""
+    for account, n in counts.items():
+        conn.execute(
+            "UPDATE account_stats SET keeps = keeps + ? WHERE account = ?",
+            (n, account),
+        )
 
 
 def db_prune(conn, cfg):
@@ -464,6 +506,7 @@ def enqueue(conn, tweets, cfg):
     ]
     now_iso = datetime.now(timezone.utc).isoformat()
     n_new = n_exact = n_near = 0
+    new_by_account = {}
     for t in tweets:
         sid = t["sid"]
         if conn.execute("SELECT 1 FROM tweets WHERE sid=?", (sid,)).fetchone():
@@ -481,6 +524,8 @@ def enqueue(conn, tweets, cfg):
         )
         refs.append(tn)
         n_new += 1
+        new_by_account[t["account"]] = new_by_account.get(t["account"], 0) + 1
+    bump_account_tweets(conn, new_by_account)
     conn.commit()
     if n_exact or n_near:
         log(f"Dedup: skipped {n_exact} exact + {n_near} near-duplicate(s) at enqueue")
@@ -663,7 +708,42 @@ def send_notice(subject, message, cfg):
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
+def print_stats(conn):
+    """Print the per-account tally: posts seen, kept, keep-rate, active dates.
+
+    Sorted by volume so the noisiest low-yield accounts (lots of posts, few or
+    no keeps) surface at a glance — the candidates to cut.
+    """
+    rows = conn.execute(
+        "SELECT account, tweets, keeps, first_seen, last_seen "
+        "FROM account_stats ORDER BY tweets DESC, account"
+    ).fetchall()
+    if not rows:
+        print("No stats yet — run the digest at least once first.")
+        return
+    tot_t = sum(r["tweets"] for r in rows)
+    tot_k = sum(r["keeps"] for r in rows)
+    print(f"{'account':22} {'posts':>6} {'kept':>5} {'keep%':>6}  since")
+    print("-" * 55)
+    for r in rows:
+        rate = (100 * r["keeps"] / r["tweets"]) if r["tweets"] else 0.0
+        since = (r["first_seen"] or "")[:10]
+        print(f"{r['account']:22} {r['tweets']:6} {r['keeps']:5} {rate:5.0f}%  {since}")
+    print("-" * 55)
+    overall = (100 * tot_k / tot_t) if tot_t else 0.0
+    print(f"{'TOTAL':22} {tot_t:6} {tot_k:5} {overall:5.0f}%  ({len(rows)} accounts)")
+
+
 def main():
+    if "--stats" in sys.argv:
+        conn = db_connect()
+        db_init(conn)
+        try:
+            print_stats(conn)
+        finally:
+            conn.close()
+        return
+
     cfg = load_config()
     accounts = read_accounts()
     prompt = read_prompt()

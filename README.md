@@ -188,6 +188,30 @@ matched by text similarity). It does **not** catch a heavy human paraphrase of
 the same news — that would need an LLM comparison. Delete `digest.db` to reset
 everything. If nothing new survives, no email is sent (logged but quiet).
 
+## Per-account stats
+
+The database keeps a running per-account tally — how many distinct posts each
+account has produced and how many the filter kept — in an `account_stats` table
+that **survives pruning**, so it accumulates over months. Use it to spot
+low-yield accounts worth cutting:
+
+```bash
+python3 twitter_digest.py --stats
+```
+
+```
+account                 posts  kept  keep%  since
+-------------------------------------------------------
+IntEngineering            412     0    0%   2026-06-23
+nasa                       88     1    1%   2026-06-23
+80000hours                 14     9   64%   2026-06-23
+...
+```
+
+Accounts with lots of posts and a near-zero keep rate are the noise; a low
+volume but high keep rate is a keeper. (Counts are of *distinct* posts —
+exact/near-duplicates are excluded, same as the digest.)
+
 ## Non-goals
 
 No web UI, no protected-account support, no automatic Nitter fallback rotation,
